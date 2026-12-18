@@ -11,6 +11,7 @@
 html,body{margin:0;min-height:100%;background:radial-gradient(ellipse at top,#1d2d43 0,#101827 65%);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}
 body{min-height:100dvh;display:flex;justify-content:center;align-items:stretch;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom)}
 button{font:inherit;color:inherit;border:0;cursor:pointer;touch-action:manipulation}
+button:disabled,select:disabled{cursor:default;opacity:.65}
 .app{width:min(100%,560px);min-height:100dvh;display:flex;flex-direction:column;padding:clamp(14px,3vh,26px) 0 18px;gap:14px}
 header{text-align:center;padding:4px 8px}
 .eyebrow{font-size:11px;letter-spacing:.22em;text-transform:uppercase;color:var(--accent);font-weight:800}
@@ -46,6 +47,7 @@ select{min-width:0;flex:1}
 @media(min-width:700px){.app{justify-content:center;min-height:100dvh}.board-wrap{flex:0 1 auto}.board{max-width:420px}}
 @media(max-height:650px){.app{gap:8px;padding-top:8px}.board-wrap{min-height:180px}.help{display:none}header{padding:0}}
 </style>
+<script src="https://www.youtube.com/game_api/v1"></script>
 </head>
 <body>
 <main class="app">
@@ -79,73 +81,344 @@ select{min-width:0;flex:1}
 <div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-labelledby="dialogTitle">
   <div class="dialog"><div class="big" id="dialogIcon">🎉</div><h2 id="dialogTitle">You cleared the field!</h2><p id="dialogText">Excellent work.</p><button id="dialogButton">Play again</button></div>
 </div>
-<script src="https://www.youtube.com/game_api/v1"></script>
 <script>
 (() => {
-  const $ = id => document.getElementById(id);
-  const boardEl=$('board'), mineEl=$('mineCount'), timerEl=$('timer'), messageEl=$('message');
-  const overlay=$('overlay');
-  const configs={easy:{rows:9,cols:9,mines:10},medium:{rows:12,cols:12,mines:22},hard:{rows:15,cols:15,mines:40}};
-  let rows=9,cols=9,mineTotal=10,cells=[],started=false,ended=false,flags=0,revealed=0,seconds=0,tick=null,mode='reveal',firstIndex=-1;
+  'use strict';
 
-  function apiCall(name,...args){try{if(window.ytgame?.game?.[name])window.ytgame.game[name](...args)}catch(e){}}
-  function startClock(){if(tick)clearInterval(tick);tick=setInterval(()=>{if(!ended){seconds++;timerEl.textContent=String(Math.min(seconds,999)).padStart(3,'0')}},1000)}
-  function stopClock(){if(tick)clearInterval(tick);tick=null}
-  function newGame(){
-    stopClock(); const c=configs[$('difficulty').value];rows=c.rows;cols=c.cols;mineTotal=c.mines;
-    cells=Array.from({length:rows*cols},()=>({mine:false,near:0,revealed:false,flag:false}));
-    started=false;ended=false;flags=0;revealed=0;seconds=0;firstIndex=-1;
-    timerEl.textContent='000';mineEl.textContent=String(mineTotal).padStart(3,'0');
-    $('face').textContent='🙂';messageEl.textContent='Tap a tile to start. Your first move is always safe.';
-    overlay.classList.remove('show');render();
+  const $ = id => document.getElementById(id);
+  const boardEl = $('board');
+  const mineEl = $('mineCount');
+  const timerEl = $('timer');
+  const messageEl = $('message');
+  const overlay = $('overlay');
+
+  const configs = {
+    easy: {rows: 9, cols: 9, mines: 10},
+    medium: {rows: 12, cols: 12, mines: 22},
+    hard: {rows: 15, cols: 15, mines: 40}
+  };
+
+  let rows = 9, cols = 9, mineTotal = 10;
+  let cells = [];
+  let started = false, ended = false, paused = false;
+  let flags = 0, revealed = 0, seconds = 0;
+  let tick = null, mode = 'reveal', firstIndex = -1;
+  let audioEnabled = true;
+
+  function inPlayables() {
+    return Boolean(window.ytgame && window.ytgame.IN_PLAYABLES_ENV);
   }
-  function neighbors(i){const r=Math.floor(i/cols),c=i%cols,out=[];for(let dr=-1;dr<=1;dr++)for(let dc=-1;dc<=1;dc++){if(!dr&&!dc)continue;let nr=r+dr,nc=c+dc;if(nr>=0&&nr<rows&&nc>=0&&nc<cols)out.push(nr*cols+nc)}return out}
-  function plant(safe){
-    let pool=cells.map((_,i)=>i).filter(i=>i!==safe&&!neighbors(safe).includes(i));
-    // If the board is small, keep the first click safe even if it has neighbors.
-    if(pool.length<mineTotal)pool=cells.map((_,i)=>i).filter(i=>i!==safe);
-    for(let n=0;n<mineTotal;n++){let k=Math.floor(Math.random()*pool.length),idx=pool.splice(k,1)[0];cells[idx].mine=true}
-    cells.forEach((cell,i)=>cell.near=neighbors(i).filter(j=>cells[j].mine).length);
+
+  function stopClock() {
+    if (tick !== null) {
+      clearInterval(tick);
+      tick = null;
+    }
   }
-  function render(){
-    boardEl.style.gridTemplateColumns=`repeat(${cols},minmax(0,1fr))`;boardEl.innerHTML='';
-    cells.forEach((cell,i)=>{
-      const b=document.createElement('button');b.className='cell';b.type='button';b.setAttribute('role','gridcell');
-      b.setAttribute('aria-label',cell.revealed?(cell.mine?'Mine':cell.near?`${cell.near} nearby mines`:'Empty'):cell.flag?'Flagged':'Hidden tile');
-      if(cell.revealed){b.classList.add('revealed');if(cell.mine){b.textContent='✹';b.classList.add(i===firstIndex?'mine-hit':'mine')}else if(cell.near){b.textContent=cell.near;b.classList.add('n'+cell.near)}}
-      else if(cell.flag){b.textContent='⚑';b.classList.add('flagged')}
-      b.addEventListener('click',()=>{if(!longPressed)handle(i);});
-      b.addEventListener('contextmenu',e=>{e.preventDefault();toggleFlag(i)});
-      let pressTimer=null,longPressed=false;
-      b.addEventListener('touchstart',()=>{longPressed=false;pressTimer=setTimeout(()=>{longPressed=true;toggleFlag(i)},430)},{passive:true});
-      b.addEventListener('touchend',()=>{if(pressTimer)clearTimeout(pressTimer);if(longPressed)setTimeout(()=>{longPressed=false},350)},{passive:true});
-      b.addEventListener('touchmove',()=>{if(pressTimer)clearTimeout(pressTimer)},{passive:true});
-      boardEl.appendChild(b);
+
+  function startClock() {
+    stopClock();
+    if (paused || ended || !started) return;
+    tick = setInterval(() => {
+      if (paused || ended) return;
+      seconds++;
+      timerEl.textContent = String(Math.min(seconds, 999)).padStart(3, '0');
+    }, 1000);
+  }
+
+  function setControlsDisabled(disabled) {
+    $('difficulty').disabled = disabled;
+    $('face').disabled = disabled;
+    $('newGame').disabled = disabled;
+    $('howTo').disabled = disabled;
+    $('revealMode').disabled = disabled;
+    $('flagMode').disabled = disabled;
+    boardEl.querySelectorAll('button').forEach(button => {
+      button.disabled = disabled;
     });
   }
-  function handle(i){if(ended)return;if(mode==='flag'){toggleFlag(i);return}reveal(i)}
-  function toggleFlag(i){if(ended||cells[i].revealed)return;cells[i].flag=!cells[i].flag;flags+=cells[i].flag?1:-1;mineEl.textContent=String(mineTotal-flags).padStart(3,'0');render()}
-  function reveal(i){
-    const cell=cells[i];if(cell.revealed||cell.flag)return;
-    if(!started){started=true;firstIndex=i;plant(i);startClock()}
-    if(cells[i].mine){cells[i].revealed=true;lose();return}
-    flood(i);render();checkWin();
+
+  function pauseGame() {
+    if (paused) return;
+    paused = true;
+    stopClock();
+    setControlsDisabled(true);
   }
-  function flood(start){
-    const stack=[start];while(stack.length){let i=stack.pop(),c=cells[i];if(c.revealed||c.flag||c.mine)continue;c.revealed=true;revealed++;if(c.near===0)neighbors(i).forEach(j=>{if(!cells[j].revealed&&!cells[j].mine&&!cells[j].flag)stack.push(j)})}
+
+  function resumeGame() {
+    if (!paused) return;
+    paused = false;
+    setControlsDisabled(false);
+    if (started && !ended) startClock();
   }
-  function lose(){ended=true;stopClock();cells.forEach(c=>{if(c.mine)c.revealed=true});$('face').textContent='😵';messageEl.textContent='Boom! Better luck next time.';render();showDialog('💥','Game over',`You found a mine. You lasted ${seconds} seconds.`)}
-  function checkWin(){if(revealed===rows*cols-mineTotal){ended=true;stopClock();$('face').textContent='😎';messageEl.textContent='Field cleared. Brilliant work!';showDialog('🏆','You cleared the field!',`All safe tiles revealed in ${seconds} seconds.`)}}
-  function showDialog(icon,title,desc){$('dialogIcon').textContent=icon;$('dialogTitle').textContent=title;$('dialogText').textContent=desc;$('dialogButton').textContent='Play again';overlay.classList.add('show')}
-  $('dialogButton').addEventListener('click',newGame);$('face').addEventListener('click',newGame);$('newGame').addEventListener('click',newGame);
-  $('difficulty').addEventListener('change',newGame);
-  $('revealMode').addEventListener('click',()=>setMode('reveal'));$('flagMode').addEventListener('click',()=>setMode('flag'));
-  function setMode(m){mode=m;$('revealMode').classList.toggle('active',m==='reveal');$('flagMode').classList.toggle('active',m==='flag')}
-  $('howTo').addEventListener('click',()=>showDialog('🧠','How to play','Reveal every safe tile without hitting a mine. Numbers show how many mines touch that tile. Switch to Flag mode (or long-press a tile) to mark suspected mines. Your first tap is always safe.'));
-  document.addEventListener('visibilitychange',()=>{if(document.hidden&&tick){stopClock()}else if(!document.hidden&&started&&!ended)startClock()});
-  window.addEventListener('resize',()=>{ /* Board state is retained on resize. */ });
-  try{if(window.ytgame?.system?.onPause)window.ytgame.system.onPause(()=>stopClock());if(window.ytgame?.system?.onResume)window.ytgame.system.onResume(()=>{if(started&&!ended)startClock()});}catch(e){}
-  newGame();apiCall('firstFrameReady');apiCall('gameReady');
+
+  function newGame() {
+    if (paused) return;
+    stopClock();
+    const config = configs[$('difficulty').value];
+    rows = config.rows;
+    cols = config.cols;
+    mineTotal = config.mines;
+    cells = Array.from({length: rows * cols}, () => ({
+      mine: false, near: 0, revealed: false, flag: false
+    }));
+    started = false;
+    ended = false;
+    flags = 0;
+    revealed = 0;
+    seconds = 0;
+    firstIndex = -1;
+    timerEl.textContent = '000';
+    mineEl.textContent = String(mineTotal).padStart(3, '0');
+    $('face').textContent = '🙂';
+    messageEl.textContent = 'Tap a tile to start. Your first move is always safe.';
+    overlay.classList.remove('show');
+    render();
+  }
+
+  function neighbors(index) {
+    const row = Math.floor(index / cols);
+    const col = index % cols;
+    const result = [];
+    for (let dr = -1; dr <= 1; dr++) {
+      for (let dc = -1; dc <= 1; dc++) {
+        if (dr === 0 && dc === 0) continue;
+        const nr = row + dr, nc = col + dc;
+        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) {
+          result.push(nr * cols + nc);
+        }
+      }
+    }
+    return result;
+  }
+
+  function plant(safeIndex) {
+    let pool = cells.map((_, index) => index)
+      .filter(index => index !== safeIndex && !neighbors(safeIndex).includes(index));
+    if (pool.length < mineTotal) {
+      pool = cells.map((_, index) => index).filter(index => index !== safeIndex);
+    }
+    for (let n = 0; n < mineTotal; n++) {
+      const pick = Math.floor(Math.random() * pool.length);
+      const index = pool.splice(pick, 1)[0];
+      cells[index].mine = true;
+    }
+    cells.forEach((cell, index) => {
+      cell.near = neighbors(index).filter(i => cells[i].mine).length;
+    });
+  }
+
+  function render() {
+    boardEl.style.gridTemplateColumns = `repeat(${cols},minmax(0,1fr))`;
+    boardEl.innerHTML = '';
+    cells.forEach((cell, index) => {
+      const button = document.createElement('button');
+      button.className = 'cell';
+      button.type = 'button';
+      button.setAttribute('role', 'gridcell');
+      button.setAttribute('aria-label',
+        cell.revealed
+          ? (cell.mine ? 'Mine' : cell.near ? `${cell.near} nearby mines` : 'Empty')
+          : (cell.flag ? 'Flagged' : 'Hidden tile')
+      );
+
+      if (cell.revealed) {
+        button.classList.add('revealed');
+        if (cell.mine) {
+          button.textContent = '✹';
+          button.classList.add(index === firstIndex ? 'mine-hit' : 'mine');
+        } else if (cell.near) {
+          button.textContent = cell.near;
+          button.classList.add('n' + cell.near);
+        }
+      } else if (cell.flag) {
+        button.textContent = '⚑';
+        button.classList.add('flagged');
+      }
+
+      button.addEventListener('click', () => {
+        if (!paused && !longPressed) handle(index);
+      });
+      button.addEventListener('contextmenu', event => {
+        event.preventDefault();
+        if (!paused) toggleFlag(index);
+      });
+
+      let pressTimer = null;
+      let longPressed = false;
+      button.addEventListener('touchstart', () => {
+        if (paused) return;
+        longPressed = false;
+        pressTimer = setTimeout(() => {
+          if (!paused) {
+            longPressed = true;
+            toggleFlag(index);
+          }
+        }, 430);
+      }, {passive: true});
+      button.addEventListener('touchend', () => {
+        if (pressTimer !== null) clearTimeout(pressTimer);
+        if (longPressed) setTimeout(() => { longPressed = false; }, 350);
+      }, {passive: true});
+      button.addEventListener('touchmove', () => {
+        if (pressTimer !== null) clearTimeout(pressTimer);
+      }, {passive: true});
+
+      boardEl.appendChild(button);
+    });
+    if (paused) setControlsDisabled(true);
+  }
+
+  function handle(index) {
+    if (paused || ended) return;
+    if (mode === 'flag') {
+      toggleFlag(index);
+      return;
+    }
+    reveal(index);
+  }
+
+  function toggleFlag(index) {
+    if (paused || ended || cells[index].revealed) return;
+    cells[index].flag = !cells[index].flag;
+    flags += cells[index].flag ? 1 : -1;
+    mineEl.textContent = String(mineTotal - flags).padStart(3, '0');
+    render();
+  }
+
+  function reveal(index) {
+    const cell = cells[index];
+    if (paused || ended || cell.revealed || cell.flag) return;
+    if (!started) {
+      started = true;
+      firstIndex = index;
+      plant(index);
+      startClock();
+    }
+    if (cells[index].mine) {
+      cells[index].revealed = true;
+      lose();
+      return;
+    }
+    flood(index);
+    render();
+    checkWin();
+  }
+
+  function flood(startIndex) {
+    const stack = [startIndex];
+    while (stack.length) {
+      const index = stack.pop();
+      const cell = cells[index];
+      if (cell.revealed || cell.flag || cell.mine) continue;
+      cell.revealed = true;
+      revealed++;
+      if (cell.near === 0) {
+        neighbors(index).forEach(neighbor => {
+          if (!cells[neighbor].revealed && !cells[neighbor].mine && !cells[neighbor].flag) {
+            stack.push(neighbor);
+          }
+        });
+      }
+    }
+  }
+
+  function lose() {
+    ended = true;
+    stopClock();
+    cells.forEach(cell => { if (cell.mine) cell.revealed = true; });
+    $('face').textContent = '😵';
+    messageEl.textContent = 'Boom! Better luck next time.';
+    render();
+    showDialog('💥', 'Game over', `You found a mine. You lasted ${seconds} seconds.`);
+  }
+
+  function checkWin() {
+    if (revealed === rows * cols - mineTotal) {
+      ended = true;
+      stopClock();
+      $('face').textContent = '😎';
+      messageEl.textContent = 'Field cleared. Brilliant work!';
+      showDialog('🏆', 'You cleared the field!', `All safe tiles revealed in ${seconds} seconds.`);
+    }
+  }
+
+  function showDialog(icon, title, description) {
+    if (paused) return;
+    $('dialogIcon').textContent = icon;
+    $('dialogTitle').textContent = title;
+    $('dialogText').textContent = description;
+    $('dialogButton').textContent = 'Play again';
+    overlay.classList.add('show');
+  }
+
+  function setMode(nextMode) {
+    if (paused || ended) return;
+    mode = nextMode;
+    $('revealMode').classList.toggle('active', mode === 'reveal');
+    $('flagMode').classList.toggle('active', mode === 'flag');
+  }
+
+  $('dialogButton').addEventListener('click', newGame);
+  $('face').addEventListener('click', newGame);
+  $('newGame').addEventListener('click', newGame);
+  $('difficulty').addEventListener('change', newGame);
+  $('revealMode').addEventListener('click', () => setMode('reveal'));
+  $('flagMode').addEventListener('click', () => setMode('flag'));
+  $('howTo').addEventListener('click', () => {
+    if (!paused) showDialog('🧠', 'How to play',
+      'Reveal every safe tile without hitting a mine. Numbers show how many mines touch that tile. Switch to Flag mode (or long-press a tile) to mark suspected mines. Your first tap is always safe.');
+  });
+
+  // This game intentionally starts a fresh board each session and has no
+  // persistent levels, unlocks, currency, or other progress to restore.
+  // It therefore uses the Playables per-session-reset cloud-save exemption.
+
+  function connectPlayablesSDK() {
+    if (!window.ytgame) return;
+
+    try {
+      if (ytgame.system && typeof ytgame.system.isAudioEnabled === 'function') {
+        audioEnabled = ytgame.system.isAudioEnabled();
+      }
+      if (ytgame.system && typeof ytgame.system.onAudioEnabledChange === 'function') {
+        ytgame.system.onAudioEnabledChange(isEnabled => {
+          audioEnabled = Boolean(isEnabled);
+          // This title currently has no audio output.
+        });
+      }
+      if (ytgame.system && typeof ytgame.system.onPause === 'function') {
+        ytgame.system.onPause(pauseGame);
+      }
+      if (ytgame.system && typeof ytgame.system.onResume === 'function') {
+        ytgame.system.onResume(resumeGame);
+      }
+    } catch (error) {
+      console.error('Playables SDK system integration error:', error);
+    }
+  }
+
+  newGame();
+  connectPlayablesSDK();
+
+  // Notify YouTube after the initial game frame has been rendered and the
+  // board is fully interactive.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      try {
+        if (window.ytgame && ytgame.game) {
+          if (typeof ytgame.game.firstFrameReady === 'function') {
+            ytgame.game.firstFrameReady();
+          }
+          if (typeof ytgame.game.gameReady === 'function') {
+            ytgame.game.gameReady();
+          }
+        }
+      } catch (error) {
+        console.error('Playables SDK readiness error:', error);
+      }
+    });
+  });
 })();
 </script>
 </body>
