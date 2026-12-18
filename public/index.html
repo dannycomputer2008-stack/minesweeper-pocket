@@ -110,6 +110,8 @@ select{min-width:0;flex:1}
   const emptySave = () => ({
     version: SAVE_VERSION,
     bestScore: 0,
+    gamesPlayed: 0,
+    gamesWon: 0,
     bestTimes: {easy: null, medium: null, hard: null}
   });
   let gameSave = emptySave();
@@ -168,6 +170,10 @@ select{min-width:0;flex:1}
     // Be tolerant of older save versions and partially populated data.
     const score = Number(raw.bestScore);
     if (Number.isSafeInteger(score) && score >= 0) result.bestScore = score;
+    for (const key of ['gamesPlayed', 'gamesWon']) {
+      const value = Number(raw[key]);
+      if (Number.isSafeInteger(value) && value >= 0) result[key] = value;
+    }
 
     if (raw.bestTimes && typeof raw.bestTimes === 'object') {
       for (const key of Object.keys(configs)) {
@@ -384,6 +390,8 @@ select{min-width:0;flex:1}
     cells.forEach(cell => { if (cell.mine) cell.revealed = true; });
     $('face').textContent = '😵';
     messageEl.textContent = 'Boom! Better luck next time.';
+    gameSave.gamesPlayed++;
+    void persistGameSave();
     render();
     showDialog('💥', 'Game over', `You found a mine. You lasted ${seconds} seconds.`);
   }
@@ -393,22 +401,17 @@ select{min-width:0;flex:1}
     const base = difficulty === 'hard' ? 30000 : difficulty === 'medium' ? 20000 : 10000;
     const score = Math.max(1, base - seconds);
 
-    let changed = false;
-    let newBestScore = false;
     if (gameSave.bestTimes[difficulty] === null ||
         seconds < gameSave.bestTimes[difficulty]) {
       gameSave.bestTimes[difficulty] = seconds;
-      changed = true;
     }
-    if (score > gameSave.bestScore) {
-      gameSave.bestScore = score;
-      changed = true;
-      newBestScore = true;
-    }
+    if (score > gameSave.bestScore) gameSave.bestScore = score;
+    gameSave.gamesPlayed++;
+    gameSave.gamesWon++;
 
-    // Persist the same best score before reporting it to YouTube.
-    if (changed) await persistGameSave();
-    if (newBestScore) await submitBestScore(gameSave.bestScore);
+    // Always persist on a win, then report the best score to YouTube.
+    await persistGameSave();
+    await submitBestScore(gameSave.bestScore);
   }
 
   function checkWin() {
