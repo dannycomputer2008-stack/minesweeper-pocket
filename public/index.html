@@ -104,6 +104,15 @@ select{min-width:0;flex:1}
   let flags = 0, revealed = 0, seconds = 0;
   let tick = null, mode = 'reveal', firstIndex = -1;
   let audioEnabled = true;
+  let cloudSaveReady = false;
+  let cloudSaveQueue = Promise.resolve();
+  const SAVE_VERSION = 1;
+  const emptySave = () => ({
+    version: SAVE_VERSION,
+    bestScore: 0,
+    bestTimes: {easy: null, medium: null, hard: null}
+  });
+  let gameSave = emptySave();
 
   function inPlayables() {
     return Boolean(window.ytgame && window.ytgame.IN_PLAYABLES_ENV);
@@ -150,6 +159,52 @@ select{min-width:0;flex:1}
     paused = false;
     setControlsDisabled(false);
     if (started && !ended) startClock();
+  }
+
+  function normalizeSave(raw) {
+    const result = emptySave();
+    if (!raw || typeof raw !== 'object') return result;
+
+    // Be tolerant of older save versions and partially populated data.
+    const score = Number(raw.bestScore);
+    if (Number.isSafeInteger(score) && score >= 0) result.bestScore = score;
+
+    if (raw.bestTimes && typeof raw.bestTimes === 'object') {
+      for (const key of Object.keys(configs)) {
+        const time = raw.bestTimes[key];
+        if (Number.isSafeInteger(time) && time >= 0) result.bestTimes[key] = time;
+      }
+    }
+    return result;
+  }
+
+  function persistGameSave() {
+    if (!cloudSaveReady || !window.ytgame?.IN_PLAYABLES_ENV ||
+        typeof ytgame.game?.saveData !== 'function') return Promise.resolve();
+
+    const serialized = JSON.stringify(gameSave);
+    // The payload is tiny; this guard also prevents accidental oversized saves.
+    if (new TextEncoder().encode(serialized).length > 3 * 1024 * 1024) {
+      console.error('Cloud save payload exceeds 3 MiB.');
+      return Promise.resolve();
+    }
+
+    cloudSaveQueue = cloudSaveQueue
+      .then(() => ytgame.game.saveData(serialized))
+      .catch(error => {
+        console.error('Playables cloud save failed:', error);
+      });
+    return cloudSaveQueue;
+  }
+
+  async function submitBestScore(score) {
+    if (!window.ytgame?.IN_PLAYABLES_ENV ||
+        typeof ytgame.engagement?.sendScore !== 'function') return;
+    try {
+      await ytgame.engagement.sendScore({value: score});
+    } catch (error) {
+      console.error('Playables sendScore failed:', error);
+    }
   }
 
   function newGame() {
@@ -333,11 +388,35 @@ select{min-width:0;flex:1}
     showDialog('💥', 'Game over', `You found a mine. You lasted ${seconds} seconds.`);
   }
 
+  async function recordWin() {
+    const difficulty = $('difficulty').value;
+    const base = difficulty === 'hard' ? 30000 : difficulty === 'medium' ? 20000 : 10000;
+    const score = Math.max(1, base - seconds);
+
+    let changed = false;
+    let newBestScore = false;
+    if (gameSave.bestTimes[difficulty] === null ||
+        seconds < gameSave.bestTimes[difficulty]) {
+      gameSave.bestTimes[difficulty] = seconds;
+      changed = true;
+    }
+    if (score > gameSave.bestScore) {
+      gameSave.bestScore = score;
+      changed = true;
+      newBestScore = true;
+    }
+
+    // Persist the same best score before reporting it to YouTube.
+    if (changed) await persistGameSave();
+    if (newBestScore) await submitBestScore(gameSave.bestScore);
+  }
+
   function checkWin() {
     if (revealed === rows * cols - mineTotal) {
       ended = true;
       stopClock();
       $('face').textContent = '😎';
+      void recordWin();
       messageEl.textContent = 'Field cleared. Brilliant work!';
       showDialog('🏆', 'You cleared the field!', `All safe tiles revealed in ${seconds} seconds.`);
     }
@@ -370,9 +449,30 @@ select{min-width:0;flex:1}
       'Reveal every safe tile without hitting a mine. Numbers show how many mines touch that tile. Switch to Flag mode (or long-press a tile) to mark suspected mines. Your first tap is always safe.');
   });
 
-  // This game intentionally starts a fresh board each session and has no
-  // persistent levels, unlocks, currency, or other progress to restore.
-  // It therefore uses the Playables per-session-reset cloud-save exemption.
+  async function initializePlayablesSDK() {
+    if (!window.ytgame) return;
+
+    try {
+      // Load cloud data before any saveData call. Older/partial save formats
+      // are normalized so a future game version can read them safely.
+      if (ytgame.IN_PLAYABLES_ENV && typeof ytgame.game?.loadData === 'function') {
+        const serialized = await ytgame.game.loadData();
+        if (serialized) {
+          try {
+            gameSave = normalizeSave(JSON.parse(serialized));
+          } catch (parseError) {
+            console.warn('Ignoring unreadable legacy save data:', parseError);
+            gameSave = emptySave();
+          }
+        }
+        cloudSaveReady = true;
+      }
+    } catch (error) {
+      // Do not overwrite cloud data if loading failed.
+      cloudSaveReady = false;
+      console.error('Playables cloud load failed; cloud saving is disabled for this session:', error);
+    }
+  }
 
   function connectPlayablesSDK() {
     if (!window.ytgame) return;
@@ -398,27 +498,40 @@ select{min-width:0;flex:1}
     }
   }
 
-  newGame();
-  connectPlayablesSDK();
+  async function bootGame() {
+    newGame();
+    // Keep the board non-interactive until cloud data has finished loading.
+    setControlsDisabled(true);
+    messageEl.textContent = 'Loading your game data…';
+    connectPlayablesSDK();
 
-  // Notify YouTube after the initial game frame has been rendered and the
-  // board is fully interactive.
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      try {
-        if (window.ytgame && ytgame.game) {
-          if (typeof ytgame.game.firstFrameReady === 'function') {
-            ytgame.game.firstFrameReady();
-          }
-          if (typeof ytgame.game.gameReady === 'function') {
-            ytgame.game.gameReady();
-          }
-        }
-      } catch (error) {
-        console.error('Playables SDK readiness error:', error);
+    // The first rendered frame is the visible loading state.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    try {
+      if (window.ytgame?.game &&
+          typeof ytgame.game.firstFrameReady === 'function') {
+        ytgame.game.firstFrameReady();
       }
-    });
-  });
+    } catch (error) {
+      console.error('Playables firstFrameReady error:', error);
+    }
+
+    await initializePlayablesSDK();
+
+    // The game is now ready for player input.
+    messageEl.textContent = 'Tap a tile to start. Your first move is always safe.';
+    setControlsDisabled(false);
+    try {
+      if (window.ytgame?.game &&
+          typeof ytgame.game.gameReady === 'function') {
+        ytgame.game.gameReady();
+      }
+    } catch (error) {
+      console.error('Playables gameReady error:', error);
+    }
+  }
+
+  void bootGame();
 })();
 </script>
 </body>
